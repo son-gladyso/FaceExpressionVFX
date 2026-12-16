@@ -98,10 +98,13 @@
    */
   var SNAPSHOT_INTERVAL_MS = 2000; // sample every 2 seconds
 
-  function buildLightSnapshot(result) {
-    if (!result) return null;
+  function isObservableValue(value) {
+    return Number.isFinite(value) && value >= 0 && value <= 1;
+  }
+
+  function buildLightSnapshot(result, now) {
     var snap = {
-      t: Date.now(),
+      t: now,
       q: result.quality ? +(result.quality.score || 0).toFixed(3) : 0,
       qa: result.quality ? result.quality.action : 'unknown',
       ts: result.temporal ? result.temporal.label : 'neutral',
@@ -114,7 +117,8 @@
       if (CFG) {
         var keys = CFG.OBSERVABLE_KEYS;
         for (var i = 0; i < keys.length; i++) {
-          snap.obs[keys[i]] = +((result.observables.values[keys[i]] || 0).toFixed(3));
+          var value = result.observables.values[keys[i]];
+          if (isObservableValue(value)) snap.obs[keys[i]] = +value.toFixed(3);
         }
       }
     }
@@ -148,63 +152,56 @@
       quality: { total: 0, paused: 0, downweighted: 0 },
     };
 
-    // Aggregate per-session averages
-    var sessionAvgs = [];
+    // Only observed values contribute. Each session has equal weight per observable.
+    var sessionMeans = {};
+    observableKeys.forEach(function (key) { sessionMeans[key] = []; });
     for (var si = 0; si < sessions.length; si++) {
       var sess = sessions[si];
       var snaps = sess.snapshots || [];
       trend.totalFrames += snaps.length;
-      trend.totalDurationMs += (sess.endTime || sess.startTime) - sess.startTime;
+      if (Number.isFinite(sess.startTime) && Number.isFinite(sess.endTime)) {
+        trend.totalDurationMs += Math.max(0, sess.endTime - sess.startTime);
+      }
 
-      var sessAvg = {};
-      for (var ki = 0; ki < observableKeys.length; ki++) sessAvg[observableKeys[ki]] = 0;
-
+      var sums = {}, counts = {};
       for (var sn = 0; sn < snaps.length; sn++) {
         var snap = snaps[sn];
-        trend.quality.total += snap.q || 0;
-        if (snap.qa === 'pause') trend.quality.paused++;
+        if (!snap) continue;
+        if (Number.isFinite(snap.q)) trend.quality.total += snap.q;
+        if (snap.qa === 'pause') {
+          trend.quality.paused++;
+          continue;
+        }
         if (snap.qa === 'downweight') trend.quality.downweighted++;
-        if (snap.obs) {
-          for (var pk = 0; pk < observableKeys.length; pk++) {
-            sessAvg[observableKeys[pk]] += (snap.obs[observableKeys[pk]] || 0);
-          }
+        if (!snap.obs) continue;
+        for (var pk = 0; pk < observableKeys.length; pk++) {
+          var name = observableKeys[pk];
+          var value = snap.obs[name];
+          if (!isObservableValue(value)) continue;
+          sums[name] = (sums[name] || 0) + value;
+          counts[name] = (counts[name] || 0) + 1;
         }
       }
-      // Normalize
-      if (snaps.length > 0) {
-        for (var nk = 0; nk < observableKeys.length; nk++) {
-          sessAvg[observableKeys[nk]] /= snaps.length;
-        }
-      }
-      sessionAvgs.push(sessAvg);
+      Object.keys(counts).forEach(function (key) {
+        sessionMeans[key].push(sums[key] / counts[key]);
+      });
     }
 
-    // Overall averages
-    for (var ak = 0; ak < observableKeys.length; ak++) {
-      var k = observableKeys[ak];
-      var sum = 0;
-      for (var sa = 0; sa < sessionAvgs.length; sa++) sum += sessionAvgs[sa][k];
-      trend.avgObservables[k] = sessionAvgs.length > 0 ? sum / sessionAvgs.length : 0;
+    function mean(values) {
+      return values.reduce(function (sum, value) { return sum + value; }, 0) / values.length;
     }
 
-    // Trend direction (compare first half vs second half)
-    if (sessionAvgs.length >= 2) {
-      var mid = Math.floor(sessionAvgs.length / 2);
-      for (var tk = 0; tk < observableKeys.length; tk++) {
-        var key = observableKeys[tk];
-        var firstHalf = 0, secondHalf = 0;
-        for (var fh = 0; fh < mid; fh++) firstHalf += sessionAvgs[fh][key];
-        firstHalf /= mid;
-        var secondCount = sessionAvgs.length - mid;
-        for (var sh = mid; sh < sessionAvgs.length; sh++) secondHalf += sessionAvgs[sh][key];
-        secondHalf /= secondCount;
-
-        var diff = secondHalf - firstHalf;
-        if (diff > 0.05) trend.trendDirection[key] = 'up';
-        else if (diff < -0.05) trend.trendDirection[key] = 'down';
-        else trend.trendDirection[key] = 'stable';
-      }
-    }
+    observableKeys.forEach(function (key) {
+      var values = sessionMeans[key];
+      if (!values.length) return;
+      trend.avgObservables[key] = mean(values);
+      if (values.length < 2) return;
+      var mid = Math.floor(values.length / 2);
+      var diff = mean(values.slice(mid)) - mean(values.slice(0, mid));
+      if (diff > 0.05) trend.trendDirection[key] = 'up';
+      else if (diff < -0.05) trend.trendDirection[key] = 'down';
+      else trend.trendDirection[key] = 'stable';
+    });
 
     return trend;
   }
@@ -213,7 +210,7 @@
   function create() {
     var _db = null;
     var _currentSession = null;
-    var _lastSnapshotTime = 0;
+    var _lastSnapshotTime = null;
 
     return {
       /** Initialize DB connection */
@@ -261,17 +258,16 @@
           endTime: null,
           snapshots: [],
         };
-        _lastSnapshotTime = 0;
+        _lastSnapshotTime = null;
       },
 
       /** Add a snapshot from current pipeline result (throttled) */
       addSnapshot: function (result) {
-        if (!_currentSession) return;
+        if (!_currentSession || !result) return;
         var now = Date.now();
-        if (now - _lastSnapshotTime < SNAPSHOT_INTERVAL_MS) return;
+        if (_lastSnapshotTime !== null && now - _lastSnapshotTime < SNAPSHOT_INTERVAL_MS) return;
+        _currentSession.snapshots.push(buildLightSnapshot(result, now));
         _lastSnapshotTime = now;
-        var snap = buildLightSnapshot(result);
-        if (snap) _currentSession.snapshots.push(snap);
       },
 
       /** End current session and save to DB */
