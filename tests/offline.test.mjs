@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import '../face-config.js';
+import '../face-history.js';
 import '../face-export.js';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -77,12 +79,117 @@ test('invalid thresholds and duplicate sample IDs do not produce a report', t =>
   assert.notEqual(run().status, 0);
 });
 
+test('a malformed manifest leaves the previous report untouched', t => {
+  for (const [name, change] of [
+    ['blank dataset', m => { m.dataset = '  '; }],
+    ['blank license', m => { m.provenance.license = '\t'; }],
+    ['object license', m => { m.provenance.license = {}; }],
+    ['duplicate sample', m => { m.samples[1].id = ' 1 '; }],
+    ['blank AU', m => {
+      m.samples[0].labels[' '] = 1;
+      m.samples[0].predictions[' '] = 1;
+    }],
+    ['invalid extra prediction', m => { m.samples[1].predictions.au1 = null; }],
+  ]) {
+    const { manifest, output, run } = syntheticEvaluation(t);
+    change(manifest);
+    writeFileSync(output, 'previous report');
+    const result = run();
+    assert.equal(result.status, 1, name);
+    if (name === 'duplicate sample') assert.match(result.stderr, /duplicate sample ID/i);
+    assert.equal(result.stdout, '', name);
+    assert.equal(readFileSync(output, 'utf8'), 'previous report', name);
+  }
+});
+
+test('trim IDs without folding case or internal spaces, and score only labeled AUs', t => {
+  const { manifest, run } = syntheticEvaluation(t);
+  manifest.samples[0].id = 0;
+  manifest.samples[0].subjectId = ' A B ';
+  manifest.samples[1].subjectId = 'A B';
+  manifest.samples[1].predictions.au1 = 1;
+  manifest.samples.push({ ...manifest.samples[0], id: 'a b', subjectId: 'a b' });
+  manifest.samples.push({ ...manifest.samples[1], id: 'A B', subjectId: 'AB' });
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const { crossSubject } = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(crossSubject), ['A B', 'AB', 'a b']);
+  assert.equal(crossSubject['A B'].heldOut.sampleCount, 2);
+  assert.equal(crossSubject['A B'].heldOut.perAU.au1.fp, 1);
+  assert.equal(crossSubject['A B'].developmentCount, 2);
+});
+
 test('the evaluation report cannot overwrite its own manifest', t => {
   const { input, manifest, run } = syntheticEvaluation(t);
   const result = run(input);
   assert.equal(readFileSync(input, 'utf8'), JSON.stringify(manifest));
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /manifest/i);
+});
+
+function session(...snapshots) {
+  return { startTime: 0, endTime: 1000, snapshots };
+}
+
+test('history sampling keeps the first frame at zero and stores only observed values', async () => {
+  let now = 0, saved;
+  function request(result) {
+    const req = { result };
+    queueMicrotask(() => req.onsuccess({ target: req }));
+    return req;
+  }
+  const store = { put(value) { saved = value; return request(1); } };
+  const db = { transaction: () => ({ objectStore: () => store }) };
+  const scope = {
+    Date: { now: () => now }, FaceConfig: globalThis.FaceConfig,
+    indexedDB: { open: () => request(db) },
+  };
+  vm.runInNewContext(readFileSync('face-history.js', 'utf8'), scope);
+  const history = scope.FaceHistory.create();
+  await history.init();
+  history.startSession('synthetic');
+  history.addSnapshot(null);
+  for (now of [0, 1999, 2000, 3000, 4000]) {
+    history.addSnapshot({ observables: { values: { browRaise: 0, cheekRaise: 0.45678, mouthOpening: NaN } } });
+  }
+  await history.endSession();
+  assert.deepEqual(Array.from(saved.snapshots, snap => snap.t), [0, 2000, 4000]);
+  assert.deepEqual({ ...saved.snapshots[0].obs }, { browRaise: 0, cheekRaise: 0.457 });
+});
+
+test('empty or paused history has no measured values or trend direction', () => {
+  const { computeTrend } = globalThis.FaceHistory;
+  assert.equal(computeTrend([]), null);
+  const trend = computeTrend([
+    session(), session({ qa: 'pause', q: 0.2, obs: { browRaise: 0.9 } }),
+    session({ obs: { browRaise: null, mouthOpening: NaN, cheekRaise: '1' } }),
+  ]);
+  assert.deepEqual(trend.avgObservables, {});
+  assert.deepEqual(trend.trendDirection, {});
+  assert.equal(trend.totalFrames, 2);
+  assert.equal(trend.quality.paused, 1);
+});
+
+test('one observed zero is a measurement but cannot establish a trend', () => {
+  const trend = globalThis.FaceHistory.computeTrend([
+    session({ qa: 'pause' }), session({ obs: { browRaise: 0 } }), session({ obs: {} }),
+  ]);
+  assert.deepEqual(trend.avgObservables, { browRaise: 0 });
+  assert.deepEqual(trend.trendDirection, {});
+});
+
+test('trend uses per-observable session means and keeps valid sessions equally weighted', () => {
+  const trend = globalThis.FaceHistory.computeTrend([
+    session({ obs: { browRaise: 0.8, cheekRaise: 0 } }, { obs: { cheekRaise: 0.5 } }),
+    session({ qa: 'pause', obs: {} }),
+    session({ qa: 'downweight', obs: { browRaise: 0.8, cheekRaise: 0.75 } }, { qa: 'pause' }),
+  ]);
+  assert.deepEqual(trend.avgObservables, { browRaise: 0.8, cheekRaise: 0.5 });
+  assert.deepEqual(trend.trendDirection, { browRaise: 'stable', cheekRaise: 'up' });
+  assert.equal(trend.quality.downweighted, 1);
+  assert.equal(trend.quality.paused, 2);
+  assert.equal(trend.totalFrames, 5);
+  assert.equal(trend.totalDurationMs, 3000);
 });
 
 test('CSV preserves measurements that first appear after a paused snapshot', () => {

@@ -588,16 +588,18 @@
         var tHTML = '<div class="trend-label">' + t('historyTrend') +
           ' (' + trend.sessionCount + ' ' + t('historySession') +
           ', ' + trend.totalFrames + ' ' + t('historyFrames') + ')</div>';
-        var psyKeys = CFG.OBSERVABLE_KEYS;
-        for (var tk = 0; tk < psyKeys.length; tk++) {
-          var k = psyKeys[tk];
-          var dir = trend.trendDirection[k] || 'stable';
-          var dirText = dir === 'up' ? t('historyTrendUp')
-            : dir === 'down' ? t('historyTrendDown') : t('historyTrendStable');
-          var dirClass = 'trend-' + dir;
-          tHTML += '<div>' + ql(k) + ': <span class="trend-val">' +
-            (trend.avgObservables[k] * 100).toFixed(0) + '%</span> ' +
-            '<span class="' + dirClass + '">' + dirText + '</span></div>';
+        for (var tk = 0; tk < CFG.OBSERVABLE_KEYS.length; tk++) {
+          var k = CFG.OBSERVABLE_KEYS[tk];
+          var avg = trend.avgObservables[k];
+          var valueText = Number.isFinite(avg) ? (avg * 100).toFixed(0) + '%' : '—';
+          tHTML += '<div>' + ql(k) + ': <span class="trend-val">' + valueText + '</span>';
+          var dir = trend.trendDirection[k];
+          if (dir) {
+            var dirText = dir === 'up' ? t('historyTrendUp')
+              : dir === 'down' ? t('historyTrendDown') : t('historyTrendStable');
+            tHTML += ' <span class="trend-' + dir + '">' + dirText + '</span>';
+          }
+          tHTML += '</div>';
         }
         trendSummary.innerHTML = tHTML;
       }

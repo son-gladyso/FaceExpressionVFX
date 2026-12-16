@@ -5,30 +5,36 @@ import path from 'node:path';
 const file = process.argv[2];
 if (!file) throw new Error('Usage: node scripts/evaluate-au.mjs <manifest.json>');
 const manifest = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
+const hasText = value => typeof value === 'string' && value.trim().length > 0;
 if (manifest?.schemaVersion !== '1.0' || !Array.isArray(manifest.samples) || !manifest.samples.length ||
-    !Number.isFinite(manifest.threshold) || !manifest.dataset || !manifest.provenance?.license) {
+    !Number.isFinite(manifest.threshold) || !hasText(manifest.dataset) || !hasText(manifest.provenance?.license)) {
   throw new Error('Invalid AU evaluation manifest: expected samples, threshold, dataset and license');
 }
 
 const { threshold, samples } = manifest;
 const subjects = new Map();
 const ids = new Set();
-const validId = value => (typeof value === 'string' && value.trim().length > 0) || Number.isFinite(value);
+const normalizeId = value => (typeof value === 'string' || Number.isFinite(value)) ? String(value).trim() : '';
 const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
 for (const sample of samples) {
-  if (!validId(sample?.id) || !validId(sample.subjectId) || ids.has(String(sample.id))) {
-    throw new Error('Expected a unique sample ID and a subject ID');
-  }
-  ids.add(String(sample.id));
+  const id = normalizeId(sample?.id);
+  const subject = normalizeId(sample?.subjectId);
+  if (!id || !subject) throw new Error('Expected a sample ID and a subject ID');
+  if (ids.has(id)) throw new Error(`Duplicate sample ID after trimming whitespace: ${id}`);
+  ids.add(id);
   if (!isMap(sample.labels) || !Object.keys(sample.labels).length || !isMap(sample.predictions)) {
-    throw new Error(`Invalid labels or predictions for sample ${sample.id}`);
+    throw new Error(`Invalid labels or predictions for sample ${id}`);
   }
-  for (const [au, label] of Object.entries(sample.labels)) {
-    if (!Number.isFinite(label) || !Number.isFinite(sample.predictions[au])) {
-      throw new Error(`Expected a numeric label and prediction for ${au} in sample ${sample.id}`);
+  for (const [au, prediction] of Object.entries(sample.predictions)) {
+    if (!au || au.trim() !== au || !Number.isFinite(prediction)) {
+      throw new Error(`Expected an unpadded AU name and numeric prediction in sample ${id}`);
     }
   }
-  const subject = String(sample.subjectId);
+  for (const [au, label] of Object.entries(sample.labels)) {
+    if (!Number.isFinite(label) || !Object.hasOwn(sample.predictions, au)) {
+      throw new Error(`Expected a numeric label and prediction for ${au} in sample ${id}`);
+    }
+  }
   if (!subjects.has(subject)) subjects.set(subject, []);
   subjects.get(subject).push(sample);
 }
