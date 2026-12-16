@@ -4,7 +4,9 @@
  * ═══════════════════════════════════════════════════════════════ */
 'use strict';
 
-var CACHE_NAME = 'facevfx-v3.11.0';
+// CacheStorage is shared across the entire origin, including sibling apps.
+var CACHE_PREFIX = 'facevfx:' + encodeURIComponent(self.registration.scope) + ':';
+var CACHE_NAME = CACHE_PREFIX + 'v3.11.1';
 
 /* Static assets to pre-cache on install */
 var PRECACHE_URLS = [
@@ -53,7 +55,7 @@ self.addEventListener('activate', function (event) {
     caches.keys().then(function (names) {
       return Promise.all(
         names
-          .filter(function (n) { return n !== CACHE_NAME; })
+          .filter(function (n) { return n.startsWith(CACHE_PREFIX) && n !== CACHE_NAME; })
           .map(function (n) { return caches.delete(n); })
       );
     }).then(function () {
@@ -62,47 +64,48 @@ self.addEventListener('activate', function (event) {
   );
 });
 
-/* ── Fetch: cache-first for local, network-first for CDN ── */
-self.addEventListener('fetch', function (event) {
-  var url = new URL(event.request.url);
+var STATIC_URLS = new Set(PRECACHE_URLS.map(function (path) {
+  return new URL(path, self.registration.scope).href;
+}));
 
-  /* Skip non-GET requests */
-  if (event.request.method !== 'GET') return;
-
-  /* CDN resources: network-first with cache fallback */
-  var isCDN = CDN_HOSTS.some(function (h) { return url.hostname === h; });
-  if (isCDN) {
-    event.respondWith(
-      fetch(event.request).then(function (response) {
-        /* Cache successful CORS (200) and opaque (status 0) responses */
-        if (response && (response.status === 200 || response.type === 'opaque')) {
-          var clone = response.clone();
-          caches.open(CACHE_NAME).then(function (cache) {
-            cache.put(event.request, clone);
-          });
-        }
-        return response;
-      }).catch(function () {
-        return caches.match(event.request);
-      })
-    );
-    return;
+async function cached(request) {
+  try {
+    var cache = await caches.open(CACHE_NAME);
+    return await cache.match(request);
+  } catch {
+    return undefined;
   }
+}
 
-  /* Local assets: cache-first */
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(event.request).then(function (cached) {
-        return cached || fetch(event.request).then(function (response) {
-          if (response && response.status === 200) {
-            var clone = response.clone();
-            caches.open(CACHE_NAME).then(function (cache) {
-              cache.put(event.request, clone);
-            });
-          }
-          return response;
-        });
-      })
-    );
+async function networkFirst(request) {
+  var response;
+  try {
+    response = await fetch(request);
+  } catch (err) {
+    var fallback = await cached(request);
+    if (fallback) return fallback;
+    throw err;
+  }
+  if (response.status === 200 || response.type === 'opaque') {
+    try {
+      var cache = await caches.open(CACHE_NAME);
+      await cache.put(request, response.clone());
+    } catch {
+      // Storage can be unavailable or full. The network response is still usable.
+    }
+  }
+  return response;
+}
+
+self.addEventListener('fetch', function (event) {
+  var request = event.request;
+  if (request.method !== 'GET') return;
+  var url = new URL(request.url);
+  if (url.protocol === 'https:' && CDN_HOSTS.includes(url.hostname)) {
+    event.respondWith(networkFirst(request));
+  } else if (STATIC_URLS.has(url.href)) {
+    event.respondWith(cached(request).then(function (hit) {
+      return hit || fetch(request);
+    }));
   }
 });

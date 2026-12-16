@@ -5,7 +5,7 @@
   "description": "Privacy-first, quality-gated FACS-inspired facial action unit visualization with uncertainty",
   "scripts": {
     "start": "npx http-server . -p 8080 -o",
-    "test": "node tests/run-tests.mjs",
+    "test": "node tests/run-tests.mjs && node --test tests/offline.test.mjs",
     "evaluate": "node scripts/evaluate-au.mjs evaluation/fixtures/synthetic-au-eval.json",
     "quality": "node scripts/quality-check.mjs",
     "lint": "eslint *.js scripts/*.mjs tests/*.mjs",

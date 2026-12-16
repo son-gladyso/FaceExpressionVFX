@@ -68,20 +68,25 @@
     return flat;
   }
 
+  function csvCell(value) {
+    var text = value == null ? '' : String(value);
+    return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  }
+
   function buildCSV(rows) {
-    if (!rows || rows.length === 0) return '';
-    var keys = Object.keys(rows[0]);
-    var lines = [keys.join(',')];
-    for (var i = 0; i < rows.length; i++) {
-      var values = [];
-      for (var j = 0; j < keys.length; j++) {
-        var value = rows[i][keys[j]];
-        var text = value == null ? '' : String(value);
-        if (/[",\n]/.test(text)) text = '"' + text.replace(/"/g, '""') + '"';
-        values.push(text);
-      }
-      lines.push(values.join(','));
-    }
+    if (!rows || !rows.length) return '';
+    // A paused or older first snapshot may be missing later measurements.
+    var columns = new Set();
+    rows.forEach(function (row) {
+      Object.keys(row).forEach(function (key) { columns.add(key); });
+    });
+    var keys = Array.from(columns);
+    var lines = [keys.map(csvCell).join(',')];
+    rows.forEach(function (row) {
+      lines.push(keys.map(function (key) {
+        return Object.prototype.hasOwnProperty.call(row, key) ? csvCell(row[key]) : '';
+      }).join(','));
+    });
     return lines.join('\n');
   }
 
@@ -110,7 +115,7 @@
   function flattenLightSnapshot(snapshot) {
     if (!snapshot) return {};
     var flat = {
-      timestamp: snapshot.t ? new Date(snapshot.t).toISOString() : '',
+      timestamp: snapshot.t != null ? new Date(snapshot.t).toISOString() : '',
       quality_score: snapshot.q == null ? '' : Number(snapshot.q).toFixed(4),
       quality_action: snapshot.qa || '',
       temporal_state: snapshot.ts || '',
@@ -120,13 +125,13 @@
     if (CFG && snapshot.obs) {
       for (var i = 0; i < CFG.OBSERVABLE_KEYS.length; i++) {
         var key = CFG.OBSERVABLE_KEYS[i];
-        flat['observable_' + key] = Number(snapshot.obs[key] || 0).toFixed(4);
+        flat['observable_' + key] = snapshot.obs[key] == null ? '' : Number(snapshot.obs[key]).toFixed(4);
       }
     }
     if (snapshot.hp) {
-      flat.headPose_yaw = Number(snapshot.hp.y || 0).toFixed(2);
-      flat.headPose_pitch = Number(snapshot.hp.p || 0).toFixed(2);
-      flat.headPose_roll = Number(snapshot.hp.r || 0).toFixed(2);
+      flat.headPose_yaw = snapshot.hp.y == null ? '' : Number(snapshot.hp.y).toFixed(2);
+      flat.headPose_pitch = snapshot.hp.p == null ? '' : Number(snapshot.hp.p).toFixed(2);
+      flat.headPose_roll = snapshot.hp.r == null ? '' : Number(snapshot.hp.r).toFixed(2);
     }
     return flat;
   }
