@@ -17,8 +17,8 @@
     return {
       current: 'neutral',
       posterior: { neutral: 1 },
-      enteredAt: 0,
-      lastTimestamp: 0,
+      enteredAt: null,
+      lastTimestamp: null,
       candidate: null,
       candidateSince: 0,
       minHoldNeutralMs: options.minHoldNeutralMs || 120,
@@ -51,7 +51,7 @@
   }
 
   function durationStayProbability(state, now) {
-    var elapsed = state.enteredAt ? now - state.enteredAt : 0;
+    var elapsed = now - state.enteredAt;
     var minHold = state.current === 'neutral' ? state.minHoldNeutralMs : state.minHoldActiveMs;
     if (elapsed < minHold) return 0.992;
     if (elapsed <= state.maxHoldMs) return 0.94;
@@ -70,8 +70,11 @@
   }
 
   function update(state, classifications, now, quality) {
-    now = typeof now === 'number' ? now : Date.now();
-    if (!state.enteredAt) state.enteredAt = now;
+    // A recording may start at exactly 0 ms. Late frames cannot rewind its clock.
+    if (typeof now !== 'number') now = Date.now();
+    if (!Number.isFinite(now)) now = state.lastTimestamp ?? 0;
+    if (state.lastTimestamp !== null) now = Math.max(state.lastTimestamp, now);
+    if (state.enteredAt === null) state.enteredAt = now;
     var qualityScale = quality && typeof quality.confidenceScale === 'number'
       ? quality.confidenceScale : 1;
     if (quality && quality.action === 'pause') {
